@@ -4,12 +4,16 @@
 
   const config = {
     endpoint: query.get('endpoint') || overlayConfig.endpoint || 'http://127.0.0.1:5059/ingest',
+    // Written by the local server to data/bridge-token.js on startup.
+    token: query.get('token') || window.HuntBridgeToken || overlayConfig.token || '',
     lineCodes: (query.get('codes') || '')
       .split(',')
       .map((value) => value.trim())
       .filter(Boolean),
     flushIntervalMs: Number(query.get('flush')) || overlayConfig.flushIntervalMs || 350,
     maxBatchSize: overlayConfig.maxBatchSize || 32,
+    maxQueueSize: overlayConfig.maxQueueSize || 2000,
+    maxRetryDelayMs: overlayConfig.maxRetryDelayMs || 30000,
     playerSnapshotIntervalMs: overlayConfig.playerSnapshotIntervalMs || 2000,
     overlayName: overlayConfig.overlayName || 'hunt-ingest-bridge',
     debug: Boolean(overlayConfig.debug),
@@ -29,6 +33,8 @@
     zoneText: 'unknown',
     queued: [],
     totalSent: 0,
+    totalDropped: 0,
+    failureCount: 0,
     lastCode: '-',
     lastError: '',
     lastFlushAt: '',
@@ -62,7 +68,9 @@
   function syncView() {
     $('#player-value').textContent = state.primaryPlayer;
     $('#endpoint-value').textContent = config.endpoint;
-    $('#queue-value').textContent = `${state.queued.length} queued / ${state.totalSent} sent`;
+    $('#queue-value').textContent =
+      `${state.queued.length} queued / ${state.totalSent} sent` +
+      (state.totalDropped ? ` / ${state.totalDropped} dropped` : '');
     $('#filter-value').textContent = config.lineCodes.join(', ');
     $('#zone-value').textContent = state.zoneText;
     $('#last-value').textContent = state.lastCode;
@@ -82,6 +90,7 @@
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'X-Hunt-Token': config.token,
         },
         body: JSON.stringify(payload),
       }).then((response) => {
@@ -99,6 +108,7 @@
       const xhr = new XMLHttpRequest();
       xhr.open('POST', url, true);
       xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.setRequestHeader('X-Hunt-Token', config.token);
       xhr.onreadystatechange = function onReadyStateChange() {
         if (xhr.readyState !== 4) {
           return;
@@ -218,15 +228,28 @@
     }
   }
 
+  // Drops the oldest lines so a stopped server cannot grow the queue without bound.
+  function trimQueue() {
+    const overflow = state.queued.length - config.maxQueueSize;
+    if (overflow > 0) {
+      state.queued.splice(0, overflow);
+      state.totalDropped += overflow;
+    }
+  }
+
   function scheduleFlush() {
     if (state.timer || state.sending || !state.queued.length) {
       return;
     }
 
+    const delay = state.failureCount
+      ? Math.min(config.flushIntervalMs * 2 ** state.failureCount, config.maxRetryDelayMs)
+      : config.flushIntervalMs;
+
     state.timer = window.setTimeout(() => {
       state.timer = null;
       flushQueue();
-    }, config.flushIntervalMs);
+    }, delay);
   }
 
   function flushQueue() {
@@ -248,6 +271,7 @@
     })
       .then((response) => {
         state.totalSent += batch.length;
+        state.failureCount = 0;
         state.lastFlushAt = new Date().toLocaleTimeString();
         state.lastError = '';
         syncView();
@@ -256,9 +280,17 @@
       })
       .catch((error) => {
         state.lastError = error.message;
+        state.failureCount += 1;
         state.queued = batch.concat(state.queued);
+        trimQueue();
         syncView();
-        setStatus('error', 'Local ingest failed', error.message);
+        setStatus(
+          'error',
+          'Local ingest failed',
+          /^HTTP 401/.test(error.message)
+            ? 'Token mismatch: start the server first, then reload this overlay.'
+            : error.message,
+        );
         debugLog('flush failed', error);
       })
       .finally(() => {
@@ -284,6 +316,7 @@
 
     state.lastCode = String(lineCode);
     state.queued.push(rawLine);
+    trimQueue();
     syncView();
     scheduleFlush();
   }

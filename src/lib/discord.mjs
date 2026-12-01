@@ -50,6 +50,8 @@ export async function sendDiscordWebhook(webhookUrl, record, imageBuffer) {
 
   const payload = {
     content,
+    // Names come from log lines and /ingest bodies; never let them ping @everyone, roles or users.
+    allowed_mentions: { parse: [] },
     embeds: [
       {
         title: record.rank ? `${record.mobName} (${record.rank} Rank)` : record.mobName,

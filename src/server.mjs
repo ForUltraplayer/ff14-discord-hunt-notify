@@ -1,4 +1,6 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import { loadRuntimeConfig } from './lib/config.mjs';
 import { normalizeIncomingBody } from './lib/parser.mjs';
 import { findMatchingHunt } from './lib/hunts.mjs';
@@ -8,8 +10,18 @@ import { appendRecord, writeImageArtifact } from './lib/store.mjs';
 import { renderRecordPng } from './lib/png-renderer.mjs';
 import { sendDiscordWebhook } from './lib/discord.mjs';
 
+// The overlay page is opened from file:// and reads this token via ../data/bridge-token.js.
+// data/ is git-ignored and not copied into release zips, so each install gets its own token.
+const DATA_DIR = new URL('../data/', import.meta.url);
+const TOKEN_HEADER = 'x-hunt-token';
+const INGEST_CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Hunt-Token',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+};
+
 function parseArgs(argv) {
-  const args = { config: './config/example.config.json', hunts: null };
+  const args = { config: './config/example.config.json', hunts: null, enableSimulate: false };
 
   for (let index = 0; index < argv.length; index += 1) {
     const current = argv[index];
@@ -21,20 +33,49 @@ function parseArgs(argv) {
     } else if (current === '--hunts' && next) {
       args.hunts = next;
       index += 1;
+    } else if (current === '--enable-simulate') {
+      args.enableSimulate = true;
     }
   }
 
   return args;
 }
 
-function json(response, statusCode, payload) {
+// GET routes deliberately carry no CORS headers so other web pages cannot read /debug/*.
+function json(response, statusCode, payload, extraHeaders = {}) {
   response.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+    ...extraHeaders,
   });
   response.end(JSON.stringify(payload, null, 2));
+}
+
+async function loadOrCreateIngestToken() {
+  const tokenUrl = new URL('ingest-token.txt', DATA_DIR);
+  let token = (await fs.readFile(tokenUrl, 'utf8').catch(() => '')).trim();
+
+  if (!/^[0-9a-f]{48}$/.test(token)) {
+    token = crypto.randomBytes(24).toString('hex');
+    await fs.mkdir(DATA_DIR, { recursive: true });
+    await fs.writeFile(tokenUrl, `${token}\n`, 'utf8');
+  }
+
+  await fs.writeFile(new URL('bridge-token.js', DATA_DIR), `window.HuntBridgeToken = '${token}';\n`, 'utf8');
+  return token;
+}
+
+function hasValidToken(request, expectedToken) {
+  const provided = Buffer.from(String(request.headers[TOKEN_HEADER] ?? ''));
+  const expected = Buffer.from(expectedToken);
+  return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+}
+
+function isJsonRequest(request) {
+  const mediaType = String(request.headers['content-type'] ?? '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  return mediaType === 'application/json';
 }
 
 function normalizedText(value) {
@@ -352,18 +393,31 @@ async function processNormalizedEvent({ event, runtime, state }) {
     return { accepted: false, type: event.type, reason: 'duplicate', record };
   }
 
-  await appendRecord(runtime.config.storage.recordsPath, record);
-  const png = await renderRecordPng(record, mapConfig);
-  const imagePath = await writeImageArtifact(
-    runtime.config.storage.imageOutputDir,
-    record.recordId,
-    png,
-    'png',
-  );
+  // The key is reserved before sending so concurrent requests cannot double-alert.
+  // It is released on any failure so the next sighting of the same target retries.
+  let png;
+  let imagePath;
+  try {
+    await appendRecord(runtime.config.storage.recordsPath, record);
+    png = await renderRecordPng(record, mapConfig);
+    imagePath = await writeImageArtifact(
+      runtime.config.storage.imageOutputDir,
+      record.recordId,
+      png,
+      'png',
+    );
+  } catch (error) {
+    state.dedupe.delete(dedupeKey);
+    console.error(`[hunt] Failed to store alert for ${record.mobName}: ${error.message}`);
+    throw error;
+  }
+
   let webhookResult;
   try {
     webhookResult = await sendDiscordWebhook(runtime.config.discord.webhookUrl, record, png);
   } catch (error) {
+    state.dedupe.delete(dedupeKey);
+    console.error(`[hunt] Discord webhook failed for ${record.mobName}: ${error.message}`);
     webhookResult = {
       delivered: false,
       reason: 'webhook-error',
@@ -383,14 +437,22 @@ async function processNormalizedEvent({ event, runtime, state }) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const runtime = await loadRuntimeConfig(args.config, args.hunts);
+  const ingestToken = await loadOrCreateIngestToken();
   const state = createRuntimeState();
 
   const server = http.createServer(async (request, response) => {
+    let corsHeaders = {};
     try {
       const requestUrl = new URL(request.url, `http://${request.headers.host ?? '127.0.0.1'}`);
 
+      const isIngestRoute =
+        requestUrl.pathname === '/ingest' ||
+        (args.enableSimulate && requestUrl.pathname === '/simulate/spawn');
+      corsHeaders = isIngestRoute ? INGEST_CORS_HEADERS : {};
+
       if (request.method === 'OPTIONS') {
-        json(response, 204, {});
+        response.writeHead(204, corsHeaders);
+        response.end();
         return;
       }
 
@@ -447,10 +509,17 @@ async function main() {
         return;
       }
 
-      if (
-        request.method === 'POST' &&
-        (requestUrl.pathname === '/ingest' || requestUrl.pathname === '/simulate/spawn')
-      ) {
+      if (request.method === 'POST' && isIngestRoute) {
+        if (!hasValidToken(request, ingestToken)) {
+          json(response, 401, { ok: false, error: 'invalid-token' }, INGEST_CORS_HEADERS);
+          return;
+        }
+
+        if (!isJsonRequest(request)) {
+          json(response, 415, { ok: false, error: 'content-type-must-be-json' }, INGEST_CORS_HEADERS);
+          return;
+        }
+
         const body = await readJsonBody(request);
         const normalizedEvents = normalizeIncomingBody(body, runtime.config.parser);
         const results = [];
@@ -461,11 +530,16 @@ async function main() {
           results.push(result);
         }
 
-        json(response, 200, {
-          ok: true,
-          received: normalizedEvents.length,
-          results,
-        });
+        json(
+          response,
+          200,
+          {
+            ok: true,
+            received: normalizedEvents.length,
+            results,
+          },
+          INGEST_CORS_HEADERS,
+        );
         return;
       }
 
@@ -474,10 +548,15 @@ async function main() {
         message: `No route for ${request.method} ${requestUrl.pathname}`,
       });
     } catch (error) {
-      json(response, 500, {
-        ok: false,
-        error: error.message,
-      });
+      json(
+        response,
+        500,
+        {
+          ok: false,
+          error: error.message,
+        },
+        corsHeaders,
+      );
     }
   });
 
@@ -490,6 +569,7 @@ async function main() {
   console.log(`Config: ${runtime.absoluteConfigPath}`);
   console.log(`Hunts: ${runtime.huntsPath}`);
   console.log(`Records: ${runtime.config.storage.recordsPath}`);
+  console.log(`Simulate endpoint: ${args.enableSimulate ? 'enabled' : 'disabled'}`);
 }
 
 main().catch((error) => {

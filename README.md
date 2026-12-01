@@ -1,5 +1,7 @@
 # FFXIV 황금 마물 디스코드 알림기
 
+[English](./README.en.md)
+
 황금 지역 A/S급 마물을 발견하면 디스코드 웹훅으로 알림을 보내주는 로컬 실행형 프로그램입니다.
 
 - 지역 / 좌표 표시
@@ -91,6 +93,10 @@ Hunt notifier listening on http://127.0.0.1:5059
 
 이 상태는 **서버만 켜진 것**입니다. 다음 단계까지 해야 알림이 옵니다.
 
+서버를 처음 실행하면 `data/ingest-token.txt` 와 `data/bridge-token.js` 가 자동으로 만들어집니다.
+오버레이 브리지는 이 토큰으로 서버에 접속하므로, **오버레이는 서버를 한 번 실행한 뒤에 등록하거나 새로고침**해 주세요.
+토큰 파일은 직접 수정하거나 다른 사람에게 공유하지 않습니다.
+
 > 테스트용은 `start-test.bat` 을 사용합니다.
 
 ---
@@ -177,6 +183,9 @@ Waiting for filtered log lines
    릴리스 폴더를 새로 풀었는데, ACT URL이 이전 `overlay/ingest-bridge.html`을 가리키면 잘못된 endpoint 설정을 쓸 수 있습니다.
 4. **5059 포트를 다른 프로그램이 잡고 있음**
    브리지가 접속은 했지만 우리 서버가 아니라서 404나 이상한 응답을 받을 수 있습니다.
+5. **`Token mismatch` 또는 `HTTP 401` 이 뜸**
+   오버레이가 서버의 토큰을 아직 읽지 못한 상태입니다. 서버를 먼저 켠 뒤 ACT 오버레이 설정에서 `새로고침` 을 누르세요.
+   오버레이 URL이 지금 실행 중인 프로그램과 같은 폴더의 `overlay/ingest-bridge.html` 인지도 확인합니다.
 
 ### `Bridge connected` 인데 알림이 안 오는 경우
 
@@ -253,14 +262,20 @@ Invoke-RestMethod 'http://127.0.0.1:5059/debug/recent' | ConvertTo-Json -Depth 6
 
 시뮬레이션 이벤트:
 
-```powershell
-node src/server.mjs --config config/example.config.json --hunts config/hunts.sample.json
-```
+`/simulate/spawn` 은 `--enable-simulate` 를 붙여 실행했을 때만 열립니다. 실사용 실행(`start-live.bat`, `start-test.bat`)에서는 꺼져 있습니다.
 
 ```powershell
+node src/server.mjs --config config/example.config.json --hunts config/hunts.sample.json --enable-simulate
+```
+
+`/ingest` 와 `/simulate/spawn` 은 `X-Hunt-Token` 헤더(값은 `data/ingest-token.txt`)와 `Content-Type: application/json` 이 있어야 받습니다.
+
+```powershell
+$token = (Get-Content data/ingest-token.txt -Raw).Trim()
 Invoke-WebRequest http://127.0.0.1:5055/simulate/spawn `
   -Method POST `
   -ContentType 'application/json' `
+  -Headers @{ 'X-Hunt-Token' = $token } `
   -InFile samples/simulated_spawn.json
 ```
 
@@ -312,3 +327,4 @@ powershell -ExecutionPolicy Bypass -File scripts/download-official-dawntrail-map
 - 로컬에서 실행되는 구조입니다.
 - ACT / OverlayPlugin 옆에서 같이 돌리는 도구입니다.
 - `config/local.config.json`, `data/` 등 로컬 민감 정보는 git에서 제외되어 있습니다.
+- 로컬 서버는 토큰이 없는 `/ingest` 요청을 거부하고, `/debug/*` 응답에는 CORS 헤더를 붙이지 않습니다. 브라우저에서 열린 다른 웹페이지가 가짜 알림을 보내거나 디버그 정보를 읽지 못하게 하기 위한 것입니다.
